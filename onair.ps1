@@ -66,9 +66,9 @@ if ($Install) {
     Write-Host "Resolved Keylight path: $absoluteKeylightPath" -ForegroundColor DarkGray
     
     # Use the absolute path in the arguments
-    $actionArgs = "-WindowStyle Hidden -ExecutionPolicy Bypass -File `"$scriptPath`" -KeylightExe `"$absoluteKeylightPath`" -ElgatoIP `"$ElgatoIP`" -NumberOfLights $NumberOfLights"
+    $actionArgs = "--headless powershell.exe -WindowStyle Hidden -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$scriptPath`" -KeylightExe `"$absoluteKeylightPath`" -ElgatoIP `"$ElgatoIP`" -NumberOfLights $NumberOfLights"
     
-    $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $actionArgs
+    $action = New-ScheduledTaskAction -Execute "conhost.exe" -Argument $actionArgs
     $trigger = New-ScheduledTaskTrigger -AtLogOn
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     $settings.ExecutionTimeLimit = "PT0S"
