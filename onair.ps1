@@ -7,6 +7,20 @@ param (
     
     [int]$NumberOfLights = 1,
 
+    # Seconds between camera power-state checks
+    [int]$PollSeconds = 2,
+
+    # Camera must be idle (D3) this long before the light is switched off (Teams shows a ~3 s D3 blip at call start)
+    [int]$OffDelaySeconds = 5,
+
+    # Optional regex on the camera's friendly name (e.g. "Kiyo"). When set, also searches device class "Image".
+    [string]$DeviceName,
+
+    # Cameras matching this regex are ignored by default (Windows Hello IR sensors)
+    [string]$ExcludeName = 'Infrared|\bIR\b|Hello',
+
+    [string]$LogFile = (Join-Path $env:LOCALAPPDATA 'keylight\onair.log'),
+
     [switch]$Install,
     [switch]$Help
 )
@@ -25,6 +39,11 @@ if ($Help) {
     Write-Host "  -ElgatoIP <IP>        (REQUIRED) The local IP address of your Elgato Keylight."
     Write-Host "  -KeylightExe <Path>   (OPTIONAL) Path to keylight.exe. Default: '.\keylight.exe'"
     Write-Host "  -NumberOfLights <Num> (OPTIONAL) Number of lights to control. Default: 1"
+    Write-Host "  -PollSeconds <n>      (OPTIONAL) Camera check interval. Default: 2"
+    Write-Host "  -OffDelaySeconds <n>  (OPTIONAL) Camera idle time before light off. Default: 5"
+    Write-Host "  -DeviceName <regex>   (OPTIONAL) Only watch cameras whose name matches (e.g. 'Kiyo')."
+    Write-Host "  -ExcludeName <regex>  (OPTIONAL) Ignore matching cameras. Default: Windows Hello IR sensors."
+    Write-Host "  -LogFile <Path>       (OPTIONAL) Log file. Default: %LOCALAPPDATA%\keylight\onair.log"
     Write-Host "  -Install              (OPTIONAL) Installs this script as a hidden Windows background task."
     Write-Host "  -Help                 (OPTIONAL) Shows this help message."
     Write-Host " "
@@ -66,7 +85,8 @@ if ($Install) {
     Write-Host "Resolved Keylight path: $absoluteKeylightPath" -ForegroundColor DarkGray
     
     # Use the absolute path in the arguments
-    $actionArgs = "--headless powershell.exe -WindowStyle Hidden -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$scriptPath`" -KeylightExe `"$absoluteKeylightPath`" -ElgatoIP `"$ElgatoIP`" -NumberOfLights $NumberOfLights"
+    $actionArgs = "--headless powershell.exe -WindowStyle Hidden -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$scriptPath`" -KeylightExe `"$absoluteKeylightPath`" -ElgatoIP `"$ElgatoIP`" -NumberOfLights $NumberOfLights -PollSeconds $PollSeconds -OffDelaySeconds $OffDelaySeconds -ExcludeName `"$ExcludeName`" -LogFile `"$LogFile`""
+    if ($DeviceName) { $actionArgs += " -DeviceName `"$DeviceName`"" }
     
     $action = New-ScheduledTaskAction -Execute "conhost.exe" -Argument $actionArgs
     $trigger = New-ScheduledTaskTrigger -AtLogOn
@@ -89,74 +109,74 @@ if ($Install) {
 }
 # --- END OF SETUP BLOCK ---
 
-# Make variables globally available for the event runspace
-$global:IsCameraActive = $false
-$global:KeylightExePath = $KeylightExe
-$global:ElgatoIP = $ElgatoIP
-$global:NumberOfLights = $NumberOfLights
+# --- MONITOR ---
+# Windows 11 (26H2 / 25H2 after Oct 2026 updates) no longer updates the CapabilityAccessManager\ConsentStore
+# registry values, so the old registry/WMI detection never fires. Instead we poll the camera's PnP power
+# state (DEVPKEY_Device_PowerData): D0 = streaming, D3 = idle. Verified with tests\windows\Test-OnAir.ps1.
 
-# 2. Define the code block (Action) to be executed WHEN an event occurs
-$EventAction = {
-    $WebcamPath = "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam"
-    $NonPackagedPath = "$WebcamPath\NonPackaged"
-    $currentState = $false
+function Write-Log([string]$Message, [string]$Color = 'Gray') {
+    $line = "[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
+    Write-Host $line -ForegroundColor $Color
+    try {
+        $dir = Split-Path $LogFile -Parent
+        if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        if ((Test-Path $LogFile) -and (Get-Item $LogFile).Length -gt 1MB) { Move-Item $LogFile "$LogFile.old" -Force }
+        Add-Content -Path $LogFile -Value $line
+    } catch { }
+}
 
-    # Check Packaged Apps (UWP / Store Apps)
-    if (Test-Path $WebcamPath) {
-        $packagedApps = Get-ChildItem -Path $WebcamPath -ErrorAction SilentlyContinue
-        foreach ($app in $packagedApps) {
-            if ($app.Name -match "NonPackaged") { continue }
-            $stopTime = (Get-ItemProperty -Path $app.PSPath -Name "LastUsedTimeStop" -ErrorAction SilentlyContinue).LastUsedTimeStop
-            if ($null -ne $stopTime -and $stopTime -eq 0) { $currentState = $true; break }
-        }
-    }
+function Get-CameraDevices {
+    $classes = if ($DeviceName) { @('Camera', 'Image') } else { @('Camera') }
+    @(Get-PnpDevice -PresentOnly -Class $classes -ErrorAction SilentlyContinue | Where-Object {
+        (-not $DeviceName -or $_.FriendlyName -match $DeviceName) -and
+        (-not $ExcludeName -or $_.FriendlyName -notmatch $ExcludeName)
+    })
+}
 
-    # Check classic desktop programs
-    if (-not $currentState -and (Test-Path $NonPackagedPath)) {
-        $nonPackagedApps = Get-ChildItem -Path $NonPackagedPath -ErrorAction SilentlyContinue
-        foreach ($app in $nonPackagedApps) {
-            $stopTime = (Get-ItemProperty -Path $app.PSPath -Name "LastUsedTimeStop" -ErrorAction SilentlyContinue).LastUsedTimeStop
-            if ($null -ne $stopTime -and $stopTime -eq 0) { $currentState = $true; break }
-        }
-    }
-
-    # State has changed? -> Toggle Keylight!
-    if ($currentState -ne $global:IsCameraActive) {
-        $global:IsCameraActive = $currentState
-        
-        if ($currentState) {
-            Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Event: Camera START" -ForegroundColor Green
-            $cmdArgs = @("--elgato-ip", $global:ElgatoIP, "--number-of-lights", $global:NumberOfLights.ToString(), "on")
-            try { & $global:KeylightExePath $cmdArgs } catch { Write-Warning "Error starting the light" }
-        } else {
-            Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Event: Camera STOP" -ForegroundColor Yellow
-            $cmdArgs = @("--elgato-ip", $global:ElgatoIP, "--number-of-lights", $global:NumberOfLights.ToString(), "off")
-            try { & $global:KeylightExePath $cmdArgs } catch { Write-Warning "Error stopping the light" }
-        }
+# Returns the names of cameras currently in D0 (streaming)
+function Get-ActiveCameras($devices) {
+    foreach ($d in $devices) {
+        $pd = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName DEVPKEY_Device_PowerData -ErrorAction SilentlyContinue).Data
+        # CM_POWER_DATA: DWORD size, then PowerState (1 = D0 ... 4 = D3)
+        if ($pd -and $pd.Length -ge 8 -and [BitConverter]::ToInt32($pd, 4) -eq 1) { $d.FriendlyName }
     }
 }
 
-# 3. Determine the user SID and build the escaped WMI path
-$currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent()
-$userSID = $currentUser.User.Value
-$hive = "HKEY_USERS"
-$registryPath = "$userSID\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam".Replace('\', '\\')
-$wmiQuery = "SELECT * FROM RegistryTreeChangeEvent WHERE Hive='$hive' AND RootPath='$registryPath'"
-
-Unregister-Event -SourceIdentifier "WebcamMonitorEvent" -ErrorAction SilentlyContinue
-
-# 4. Register event and keep open
-try {
-    Write-Host "Registering event listener... Target IP: $global:ElgatoIP" -ForegroundColor Cyan
-    Register-WmiEvent -Query $wmiQuery -SourceIdentifier "WebcamMonitorEvent" -Action $EventAction | Out-Null
-
-    Write-Host "Monitoring is running. Press Ctrl+C to exit..."
-    while ($true) { 
-        Wait-Event 
-    }
+function Set-Light([string]$State) {
+    $cmdArgs = @("--elgato-ip", $ElgatoIP, "--number-of-lights", $NumberOfLights.ToString(), $State)
+    try {
+        & $KeylightExe @cmdArgs 2>&1 | ForEach-Object { Write-Log "keylight: $_" 'DarkGray' }
+        if ($LASTEXITCODE -ne 0) { Write-Log "keylight exited with code $LASTEXITCODE" 'Red' }
+    } catch { Write-Log "Error switching light $State : $_" 'Red' }
 }
-finally {
-    # 5. Clean up properly on exit
-    Write-Host "`nExiting script and cleaning up event listener..." -ForegroundColor Yellow
-    Unregister-Event -SourceIdentifier "WebcamMonitorEvent" -ErrorAction SilentlyContinue
+
+$devices = Get-CameraDevices
+Write-Log "Monitoring started. Target IP: $ElgatoIP. Cameras: $(if ($devices) { ($devices.FriendlyName -join ', ') } else { '(none found yet)' })" 'Cyan'
+Write-Host "Press Ctrl+C to exit..."
+
+$cameraActive = $false
+$idleSince = $null
+$loops = 0
+while ($true) {
+    # re-scan devices now and then so hot-plugged cameras are picked up
+    if ((++$loops % 30) -eq 0 -or -not $devices) { $devices = Get-CameraDevices }
+
+    $active = @(Get-ActiveCameras $devices)
+    if ($active.Count -gt 0) {
+        $idleSince = $null
+        if (-not $cameraActive) {
+            $cameraActive = $true
+            Write-Log "Event: Camera START ($($active -join ', '))" 'Green'
+            Set-Light 'on'
+        }
+    } elseif ($cameraActive) {
+        if ($null -eq $idleSince) { $idleSince = Get-Date }
+        if (((Get-Date) - $idleSince).TotalSeconds -ge $OffDelaySeconds) {
+            $cameraActive = $false
+            $idleSince = $null
+            Write-Log "Event: Camera STOP" 'Yellow'
+            Set-Light 'off'
+        }
+    }
+    Start-Sleep -Seconds $PollSeconds
 }
