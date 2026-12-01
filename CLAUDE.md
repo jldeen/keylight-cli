@@ -11,7 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```sh
 cargo build                 # debug build -> target/debug/keylight
 cargo build --release
-cargo run -- --elgato-ip <ip> --number-of-lights 1 on   # on | off | status
+cargo run -- --elgato-ip <ip> on   # on | off | status  (or --discover instead of --elgato-ip)
 cargo fmt --all -- --check  # CI lint step
 cargo clippy                # CI lint step
 cargo test                  # CI runs this, but there are currently no tests
@@ -23,14 +23,17 @@ CI (`.github/workflows/build-ci.yml`) runs check, test, fmt, and clippy on ubunt
 
 ## Architecture
 
-- `src/cli.rs` — `get_app_cli(version)` builds the clap 3 `Command` (positional `on/off/status`, `--brightness`, `--temperature`, `--elgato-ip`, `--number-of-lights`, `--verbose`). Most options can also come from env vars (`brightness`, `temperature`, `elgato_ip`, `number_of_lights`; lowercase names).
-- `src/main.rs` — single async `main` (tokio + reqwest): parses args, sets up `env_logger` (verbosity from `-v` count, overridable via `LOG_LEVEL`), builds the JSON body, sends one PUT, and for `status` reads `lights[0].on` from the response.
+- `src/cli.rs` — `get_app_cli(version)` builds the clap 3 `Command` (positional `on/off/status`, `--brightness`, `--temperature`, `--elgato-ip`, `--number-of-lights`, `--discover`, `--timeout`, `--verbose`). Most options can also come from env vars (`brightness`, `temperature`, `elgato_ip`, `number_of_lights`; lowercase names).
+- `src/discovery.rs` — `discover_lights(timeout)`: mDNS browse for `_elg._tcp.local.` via `mdns-sd`; returns early 5s after the last new light, so `--discover` costs ≥5s per call.
+- `src/main.rs` — single async `main` (tokio + reqwest): parses args, sets up `env_logger` (verbosity from `-v` count, overridable via `LOG_LEVEL`), builds the JSON body, then per target light (`--elgato-ip`, or every light found by `--discover`) sends one request; unreachable lights are reported and skipped, exit code 1 if any failed.
 
 Things to know before changing behavior:
-- The same PUT is sent for `on`, `off` **and** `status` (switch value 2). `status` therefore also sends the default brightness/temperature in the body, and `on` always applies `--brightness` (default 20) / `--temperature` (default 213, Elgato's raw mireds-style value, not Kelvin).
-- `on`/`off` print the power state locally before the request is made, regardless of whether it succeeds.
-- Only `lights[0]` is addressed; `--number-of-lights` is just passed through as `numberOfLights`.
-- Uses clap 3.x API (`possible_values`, `occurrences_of`, `takes_value`); don't copy clap 4 idioms.
+- `on`/`off` send a PUT; `status` sends a GET (read-only) and prints power, brightness and temperature (with approx. Kelvin).
+- The PUT body always has `on`; `brightness`/`temperature` are only included when set explicitly (CLI or env var, checked via `value_source`), so a plain `on`/`off` keeps the light's current settings. Defaults (20 / 213) only exist for `--help`. Brightness accepts 0-100, `NN%` or `low|medium|high`; temperature accepts 143-344 (raw mireds-style, not Kelvin) or `warm|medium|cool`.
+- `on`/`off` print "Turning N Elgato Keylight(s) on/off..." before the request is made, regardless of whether it succeeds.
+- Only `lights[0]` of each device is addressed; `--number-of-lights` (default 1) is just passed through as `numberOfLights`. It is kept because `onair.ps1` passes it.
+- Either `--discover` or `--elgato-ip` is required. Prefer a fixed IP for the on-air scripts (discovery adds latency).
+- Uses clap 3.x API (`possible_values`, `value_source`, `takes_value`); don't copy clap 4 idioms.
 
 ## On-air scripts
 
